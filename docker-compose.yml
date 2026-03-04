@@ -1,0 +1,83 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cryptoengine-postgres
+    environment:
+      POSTGRES_DB: cryptoengine
+      POSTGRES_USER: cryptoengine
+      POSTGRES_PASSWORD: cryptoengine
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    container_name: cryptoengine-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+
+  backend:
+    build:
+      context: ./backend
+    container_name: cryptoengine-backend
+    env_file:
+      - ./.env
+    environment:
+      POSTGRES_DSN: postgresql+asyncpg://cryptoengine:cryptoengine@postgres:5432/cryptoengine
+      REDIS_DSN: redis://redis:6379/0
+    volumes:
+      - ./backend:/app
+      - ./freqtrade:/workspace/freqtrade
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - "8000:8000"
+
+  worker:
+    build:
+      context: ./backend
+    container_name: cryptoengine-worker
+    env_file:
+      - ./.env
+    environment:
+      POSTGRES_DSN: postgresql+asyncpg://cryptoengine:cryptoengine@postgres:5432/cryptoengine
+      REDIS_DSN: redis://redis:6379/0
+      IN_API_BOT_WORKER_ENABLED: "false"
+    command: ["python", "-m", "app.workers.bot_signal_worker"]
+    volumes:
+      - ./backend:/app
+      - ./freqtrade:/workspace/freqtrade
+    depends_on:
+      - postgres
+      - redis
+      - backend
+    profiles: ["worker"]
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: cryptoengine-frontend
+    depends_on:
+      - backend
+    ports:
+      - "4200:80"
+
+  freqtrade:
+    image: freqtradeorg/freqtrade:stable_freqaitorch
+    container_name: cryptoengine-freqtrade
+    profiles: ["backtest"]
+    volumes:
+      - ./freqtrade/user_data:/freqtrade/user_data
+      - ./freqtrade/user_data/strategies:/freqtrade/user_data/strategies
+    command: ["trade", "--help"]
+
+volumes:
+  postgres_data:
+  redis_data:

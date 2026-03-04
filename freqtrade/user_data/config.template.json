@@ -1,0 +1,15 @@
+{
+  "max_open_trades": 3,
+  "stake_currency": "USDT",
+  "stake_amount": "unlimited",
+  "dry_run": true,
+  "exchange": {
+    "name": "binance",
+    "key": "",
+    "secret": ""
+  },
+  "pairlists": [
+    { "method": "StaticPairList", "pairs": ["BTC/USDT", "ETH/USDT"] }
+  ],
+  "timeframe": "1h"
+}

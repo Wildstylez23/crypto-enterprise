@@ -1,0 +1,3526 @@
+# =========================================
+# File: docker-compose.yml
+# =========================================
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: tradingapp
+      POSTGRES_USER: tradingapp
+      POSTGRES_PASSWORD: tradingapp
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: local
+      APP_NAME: Trading Desktop
+      DATABASE_URL: postgresql+asyncpg://tradingapp:tradingapp@postgres:5432/tradingapp
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: change-me-in-local
+      JWT_ALG: HS256
+      ACCESS_TOKEN_TTL_MINUTES: "720"
+      CREATE_SCHEMA_ON_STARTUP: "true"
+      CREATE_DEFAULT_ADMIN: "true"
+      DEFAULT_ADMIN_EMAIL: admin@local
+      DEFAULT_ADMIN_PASSWORD: adminadmin
+      RATE_LIMIT_PER_MINUTE: "240"
+      FX_PROVIDER: manual
+      EURUSD_RATE: "1.08"
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - "8000:8000"
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: local
+      APP_NAME: Trading Desktop
+      DATABASE_URL: postgresql+asyncpg://tradingapp:tradingapp@postgres:5432/tradingapp
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET: change-me-in-local
+      JWT_ALG: HS256
+      CREATE_SCHEMA_ON_STARTUP: "false"
+      RATE_LIMIT_PER_MINUTE: "240"
+      FX_PROVIDER: manual
+      EURUSD_RATE: "1.08"
+    depends_on:
+      - postgres
+      - redis
+    command: ["arq", "app.worker.worker_settings.WorkerSettings"]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      API_BASE_URL: http://localhost:8000
+    depends_on:
+      - api
+    ports:
+      - "4200:80"
+
+volumes:
+  pgdata:
+
+
+# =========================================
+# File: backend/Dockerfile
+# =========================================
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    curl \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
+COPY app /app/app
+COPY alembic.ini /app/alembic.ini
+COPY alembic /app/alembic
+COPY tests /app/tests
+
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host=0.0.0.0", "--port=8000"]
+
+
+# =========================================
+# File: backend/requirements.txt
+# =========================================
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.6
+pydantic-settings>=2.2
+SQLAlchemy>=2.0
+asyncpg>=0.29
+alembic>=1.13
+python-jose[cryptography]>=3.3
+passlib[bcrypt]>=1.7
+redis>=5.0
+arq>=0.26
+httpx>=0.27
+orjson>=3.9
+reportlab>=4.0
+torch>=2.2
+
+
+# =========================================
+# File: backend/app/__init__.py
+# =========================================
+__all__ = []
+
+
+# =========================================
+# File: backend/app/core/config.py
+# =========================================
+from __future__ import annotations
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="", case_sensitive=False)
+
+    app_env: str = "local"
+    app_name: str = "Trading Desktop"
+
+    database_url: str
+    redis_url: str
+
+    jwt_secret: str
+    jwt_alg: str = "HS256"
+    access_token_ttl_minutes: int = 12 * 60
+
+    create_schema_on_startup: bool = False
+    create_default_admin: bool = False
+    default_admin_email: str = "admin@local"
+    default_admin_password: str = "adminadmin"
+
+    rate_limit_per_minute: int = 240
+
+    fx_provider: str = "manual"
+    eurusd_rate: float = 1.08
+
+
+settings = Settings()
+
+
+# =========================================
+# File: backend/app/core/security.py
+# =========================================
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+
+from app.core.config import settings
+
+_pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def hash_password(password: str) -> str:
+    return _pwd.hash(password)
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    return _pwd.verify(password, password_hash)
+
+
+def create_access_token(subject: str, claims: dict[str, Any]) -> str:
+    now = datetime.now(timezone.utc)
+    exp = now + timedelta(minutes=settings.access_token_ttl_minutes)
+    payload = {"sub": subject, "iat": int(now.timestamp()), "exp": int(exp.timestamp()), **claims}
+    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_alg)
+
+
+def decode_token(token: str) -> dict[str, Any]:
+    try:
+        return jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_alg])
+    except JWTError as e:
+        raise ValueError("Invalid token") from e
+
+
+# =========================================
+# File: backend/app/db/session.py
+# =========================================
+from __future__ import annotations
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from app.core.config import settings
+
+engine = create_async_engine(settings.database_url, pool_pre_ping=True)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+
+
+async def get_db_session() -> AsyncSession:
+    async with AsyncSessionLocal() as session:
+        yield session
+
+
+# =========================================
+# File: backend/app/db/base.py
+# =========================================
+from __future__ import annotations
+
+from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+# Import models so Alembic can discover them
+from app.models.alerts import AlertRule, Incident, Insight, Task  # noqa: E402,F401
+from app.models.audit import AuditEvent  # noqa: E402,F401
+from app.models.backtests import BacktestRun  # noqa: E402,F401
+from app.models.bots import Bot, Strategy  # noqa: E402,F401
+from app.models.trading import Balance, ExchangeAccount, Order, PortfolioSnapshot, Position, Trade  # noqa: E402,F401
+from app.models.users import User, Workspace, WorkspaceMembership  # noqa: E402,F401
+
+
+# =========================================
+# File: backend/app/models/enums.py
+# =========================================
+from __future__ import annotations
+
+from enum import Enum
+
+
+class Role(str, Enum):
+    admin = "admin"
+    trader = "trader"
+    viewer = "viewer"
+
+
+class ExchangeStatus(str, Enum):
+    healthy = "healthy"
+    degraded = "degraded"
+    down = "down"
+
+
+class BotStatus(str, Enum):
+    active = "active"
+    paused = "paused"
+    error = "error"
+    paper = "paper"
+    draft = "draft"
+
+
+class Side(str, Enum):
+    long = "long"
+    short = "short"
+    buy = "buy"
+    sell = "sell"
+
+
+class OrderStatus(str, Enum):
+    open = "open"
+    closed = "closed"
+    canceled = "canceled"
+    rejected = "rejected"
+
+
+class IncidentSeverity(str, Enum):
+    info = "info"
+    warning = "warning"
+    critical = "critical"
+
+
+class IncidentStatus(str, Enum):
+    open = "open"
+    acknowledged = "acknowledged"
+    resolved = "resolved"
+    snoozed = "snoozed"
+
+
+class TaskStatus(str, Enum):
+    open = "open"
+    done = "done"
+    snoozed = "snoozed"
+
+
+class BacktestStatus(str, Enum):
+    queued = "queued"
+    running = "running"
+    success = "success"
+    failed = "failed"
+
+
+# =========================================
+# File: backend/app/models/users.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+from app.models.enums import Role
+
+
+class Workspace(Base):
+    __tablename__ = "workspaces"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    members: Mapped[list["WorkspaceMembership"]] = relationship(back_populates="workspace", cascade="all, delete-orphan")
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    preferences: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    memberships: Mapped[list["WorkspaceMembership"]] = relationship(back_populates="user", cascade="all, delete-orphan")
+
+
+class WorkspaceMembership(Base):
+    __tablename__ = "workspace_memberships"
+    __table_args__ = (UniqueConstraint("workspace_id", "user_id", name="uq_workspace_user"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    role: Mapped[Role] = mapped_column(String(32), default=Role.viewer.value, nullable=False)
+
+    workspace: Mapped[Workspace] = relationship(back_populates="members")
+    user: Mapped[User] = relationship(back_populates="memberships")
+
+
+# =========================================
+# File: backend/app/models/trading.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Numeric, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base
+from app.models.enums import ExchangeStatus, OrderStatus, Side
+
+
+NUM = Numeric(38, 18)
+
+
+class ExchangeAccount(Base):
+    __tablename__ = "exchange_accounts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    exchange_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    account_label: Mapped[str] = mapped_column(String(128), nullable=False)
+
+    permissions: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default=ExchangeStatus.healthy.value, nullable=False)
+
+    last_sync: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    latency_ms_avg: Mapped[int | None] = mapped_column(nullable=True)
+    error_rate_24h: Mapped[float | None] = mapped_column(nullable=True)
+    rate_limit_usage: Mapped[float | None] = mapped_column(nullable=True)
+    api_key_rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    balances: Mapped[list["Balance"]] = relationship(back_populates="exchange_account", cascade="all, delete-orphan")
+
+
+class Balance(Base):
+    __tablename__ = "balances"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+    exchange_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("exchange_accounts.id"), nullable=False)
+
+    asset: Mapped[str] = mapped_column(String(32), nullable=False)
+    free: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    locked: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    total: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    value_usd: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    value_eur: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    exchange_account: Mapped[ExchangeAccount] = relationship(back_populates="balances")
+
+
+class Position(Base):
+    __tablename__ = "positions"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+    exchange_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("exchange_accounts.id"), nullable=False)
+
+    symbol: Mapped[str] = mapped_column(String(48), nullable=False)
+    side: Mapped[str] = mapped_column(String(16), nullable=False)  # long/short
+    qty: Mapped[float] = mapped_column(NUM, nullable=False)
+    entry_price: Mapped[float] = mapped_column(NUM, nullable=False)
+    mark_price: Mapped[float] = mapped_column(NUM, nullable=False)
+
+    unrealized_pnl: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    realized_pnl_range: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    leverage: Mapped[float | None] = mapped_column(NUM, nullable=True)
+    margin_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    liq_price: Mapped[float | None] = mapped_column(NUM, nullable=True)
+
+    stop_price: Mapped[float | None] = mapped_column(NUM, nullable=True)
+    take_profit_price: Mapped[float | None] = mapped_column(NUM, nullable=True)
+
+    linked_bot_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bots.id"), nullable=True)
+
+    is_open: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+    exchange_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("exchange_accounts.id"), nullable=False)
+
+    symbol: Mapped[str] = mapped_column(String(48), nullable=False)
+    type: Mapped[str] = mapped_column(String(24), nullable=False)  # market/limit/stop/OCO...
+    side: Mapped[str] = mapped_column(String(8), nullable=False)  # buy/sell
+    price: Mapped[float | None] = mapped_column(NUM, nullable=True)
+    qty: Mapped[float] = mapped_column(NUM, nullable=False)
+    filled: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    status: Mapped[str] = mapped_column(String(16), default=OrderStatus.open.value, nullable=False)
+
+    reduce_only: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    tif: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bots.id"), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class Trade(Base):
+    __tablename__ = "trades"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+    exchange_account_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("exchange_accounts.id"), nullable=False)
+
+    time: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(48), nullable=False)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    price: Mapped[float] = mapped_column(NUM, nullable=False)
+    qty: Mapped[float] = mapped_column(NUM, nullable=False)
+    fee_asset: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    fee_amount: Mapped[float | None] = mapped_column(NUM, nullable=True)
+
+    order_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("orders.id"), nullable=True)
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bots.id"), nullable=True)
+
+
+class PortfolioSnapshot(Base):
+    __tablename__ = "portfolio_snapshots"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    total_value_usd: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    total_value_eur: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    deposits: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    withdrawals: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    realized_pnl: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    unrealized_pnl: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    fees_paid: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    slippage_avg: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    slippage_p95: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    margin_usage: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    gross_exposure: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+    net_exposure: Mapped[float] = mapped_column(NUM, default=0, nullable=False)
+
+    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+
+# =========================================
+# File: backend/app/models/bots.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, String, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+from app.models.enums import BotStatus
+
+
+class Strategy(Base):
+    __tablename__ = "strategies"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    version: Mapped[str] = mapped_column(String(64), default="1", nullable=False)
+    parameters_schema: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    code_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    signature: Mapped[str | None] = mapped_column(String(256), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Bot(Base):
+    __tablename__ = "bots"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default=BotStatus.draft.value, nullable=False)
+
+    strategy_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("strategies.id"), nullable=True)
+
+    exchange_scope: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    universe: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    risk_profile: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    execution_profile: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    last_heartbeat: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+# =========================================
+# File: backend/app/models/alerts.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+from app.models.enums import IncidentSeverity, IncidentStatus, TaskStatus
+
+
+class AlertRule(Base):
+    __tablename__ = "alert_rules"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    name: Mapped[str] = mapped_column(String(160), nullable=False)
+    trigger: Mapped[str] = mapped_column(String(64), nullable=False)
+    conditions: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    actions: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    enabled: Mapped[bool] = mapped_column(default=True, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    severity: Mapped[str] = mapped_column(String(16), default=IncidentSeverity.info.value, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), default=IncidentStatus.open.value, nullable=False)
+
+    title: Mapped[str] = mapped_column(String(220), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    runbook_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    acknowledged_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Insight(Base):
+    __tablename__ = "insights"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), default=IncidentSeverity.info.value, nullable=False)
+
+    title: Mapped[str] = mapped_column(String(220), nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    recommended_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    status: Mapped[str] = mapped_column(String(16), default=TaskStatus.open.value, nullable=False)
+    title: Mapped[str] = mapped_column(String(220), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    metadata: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# =========================================
+# File: backend/app/models/audit.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, String, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    actor_user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    action: Mapped[str] = mapped_column(String(120), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(120), nullable=False)
+
+    before: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    after: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+# =========================================
+# File: backend/app/models/backtests.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db.base import Base
+from app.models.enums import BacktestStatus
+
+
+class BacktestRun(Base):
+    __tablename__ = "backtest_runs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("workspaces.id"), nullable=False)
+
+    strategy_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("strategies.id"), nullable=True)
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("bots.id"), nullable=True)
+
+    status: Mapped[str] = mapped_column(String(16), default=BacktestStatus.queued.value, nullable=False)
+    timerange: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    config: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+    result: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
+
+    logs: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    requested_by: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# =========================================
+# File: backend/app/schemas/common.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict
+
+
+class APIModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class IdRef(APIModel):
+    id: uuid.UUID
+
+
+class TimeseriesPoint(APIModel):
+    ts: datetime
+    value: float
+
+
+class Paginated(APIModel):
+    items: list[Any]
+    total: int
+
+
+# =========================================
+# File: backend/app/schemas/auth.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from pydantic import BaseModel, EmailStr
+
+
+class LoginRequest(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class MeResponse(BaseModel):
+    user_id: uuid.UUID
+    email: str
+    workspace_id: uuid.UUID
+    role: str
+
+
+# =========================================
+# File: backend/app/schemas/dashboard.py
+# =========================================
+from __future__ import annotations
+
+from datetime import datetime
+from pydantic import BaseModel
+
+
+class KPI(BaseModel):
+    key: str
+    title: str
+    primary: float | str
+    secondary: str | None = None
+    status: str | None = None
+    tooltip: str | None = None
+
+
+class DashboardKPIResponse(BaseModel):
+    currency: str
+    from_ts: datetime
+    to_ts: datetime
+    kpis: list[KPI]
+
+
+class EquityCurveResponse(BaseModel):
+    currency: str
+    points: list[dict]
+
+
+class PnLBreakdownItem(BaseModel):
+    label: str
+    value: float
+
+
+class PnLBreakdownResponse(BaseModel):
+    mode: str
+    items: list[PnLBreakdownItem]
+
+
+class ExposureItem(BaseModel):
+    symbol: str
+    gross: float
+    net: float
+
+
+class ExposureResponse(BaseModel):
+    items: list[ExposureItem]
+
+
+class DrawdownPoint(BaseModel):
+    ts: datetime
+    equity: float
+    drawdown: float
+
+
+class DrawdownResponse(BaseModel):
+    currency: str
+    points: list[DrawdownPoint]
+
+
+# =========================================
+# File: backend/app/schemas/trading.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from pydantic import BaseModel
+
+
+class PositionRow(BaseModel):
+    id: uuid.UUID
+    symbol: str
+    side: str
+    qty: float
+    entry_price: float
+    mark_price: float
+    unrealized_pnl: float
+    leverage: float | None = None
+    margin_mode: str | None = None
+    liq_price: float | None = None
+    stop_price: float | None = None
+    take_profit_price: float | None = None
+    bot_id: uuid.UUID | None = None
+    updated_at: datetime | None = None
+
+
+class OrderRow(BaseModel):
+    id: uuid.UUID
+    symbol: str
+    type: str
+    side: str
+    price: float | None
+    qty: float
+    filled: float
+    status: str
+    reduce_only: bool
+    created_at: datetime
+
+
+class TradeRow(BaseModel):
+    id: uuid.UUID
+    time: datetime
+    symbol: str
+    side: str
+    price: float
+    qty: float
+    fee_asset: str | None
+    fee_amount: float | None
+    bot_id: uuid.UUID | None = None
+
+
+# =========================================
+# File: backend/app/schemas/bots.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from pydantic import BaseModel
+
+
+class BotListItem(BaseModel):
+    id: uuid.UUID
+    name: str
+    status: str
+    last_heartbeat: datetime | None
+
+
+class BotDetail(BaseModel):
+    id: uuid.UUID
+    name: str
+    status: str
+    strategy_id: uuid.UUID | None
+    risk_profile: dict
+    execution_profile: dict
+    exchange_scope: dict
+    universe: dict
+    last_heartbeat: datetime | None
+
+
+# =========================================
+# File: backend/app/schemas/insights.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from pydantic import BaseModel
+
+
+class InsightRow(BaseModel):
+    id: uuid.UUID
+    kind: str
+    severity: str
+    title: str
+    summary: str | None
+    recommended_action: str | None
+    created_at: datetime
+
+
+class TaskRow(BaseModel):
+    id: uuid.UUID
+    status: str
+    title: str
+    description: str | None
+    created_at: datetime
+
+
+# =========================================
+# File: backend/app/schemas/backtests.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from pydantic import BaseModel
+
+
+class BacktestCreateRequest(BaseModel):
+    timerange: str
+    strategy_id: uuid.UUID | None = None
+    bot_id: uuid.UUID | None = None
+    config: dict = {}
+
+
+class BacktestRunResponse(BaseModel):
+    id: uuid.UUID
+    status: str
+    timerange: str
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    result: dict
+    logs: str | None
+
+
+# =========================================
+# File: backend/app/infra/redis_client.py
+# =========================================
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import redis.asyncio as redis
+
+from app.core.config import settings
+
+
+class RedisClient:
+    def __init__(self) -> None:
+        self._redis = redis.from_url(settings.redis_url, encoding="utf-8", decode_responses=True)
+
+    @property
+    def raw(self) -> redis.Redis:
+        return self._redis
+
+    async def get_json(self, key: str) -> Any | None:
+        v = await self._redis.get(key)
+        if v is None:
+            return None
+        return json.loads(v)
+
+    async def set_json(self, key: str, value: Any, ttl_seconds: int) -> None:
+        await self._redis.set(key, json.dumps(value, default=str), ex=ttl_seconds)
+
+
+redis_client = RedisClient()
+
+
+# =========================================
+# File: backend/app/middleware/rate_limit.py
+# =========================================
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+from fastapi import Request
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse, Response
+
+from app.core.config import settings
+from app.infra.redis_client import redis_client
+
+
+TOKEN_BUCKET_LUA = r"""
+local key=KEYS[1]
+local capacity=tonumber(ARGV[1])
+local refill_rate=tonumber(ARGV[2])
+local now=tonumber(ARGV[3])
+local requested=tonumber(ARGV[4])
+
+local data=redis.call("HMGET", key, "tokens", "ts")
+local tokens=tonumber(data[1])
+local ts=tonumber(data[2])
+
+if tokens == nil then tokens = capacity end
+if ts == nil then ts = now end
+
+local delta = now - ts
+if delta < 0 then delta = 0 end
+
+local refill = delta * refill_rate
+tokens = math.min(capacity, tokens + refill)
+
+local allowed = 0
+if tokens >= requested then
+  allowed = 1
+  tokens = tokens - requested
+end
+
+redis.call("HMSET", key, "tokens", tokens, "ts", now)
+redis.call("EXPIRE", key, math.ceil((capacity / refill_rate) * 2))
+
+return {allowed, tokens, capacity}
+"""
+
+
+@dataclass(frozen=True)
+class RateLimitDecision:
+    allowed: bool
+    remaining: int
+    capacity: int
+
+
+class RateLimiter:
+    def __init__(self, capacity_per_minute: int) -> None:
+        self.capacity = capacity_per_minute
+        self.refill_rate = capacity_per_minute / 60.0  # tokens/sec
+
+    async def allow(self, key: str) -> RateLimitDecision:
+        now = int(time.time())
+        res = await redis_client.raw.eval(
+            TOKEN_BUCKET_LUA,
+            1,
+            f"ratelimit:{key}",
+            self.capacity,
+            self.refill_rate,
+            now,
+            1,
+        )
+        allowed = bool(int(res[0]))
+        remaining = int(float(res[1]))
+        capacity = int(res[2])
+        return RateLimitDecision(allowed=allowed, remaining=max(0, remaining), capacity=capacity)
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app) -> None:
+        super().__init__(app)
+        self._limiter = RateLimiter(settings.rate_limit_per_minute)
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        user_key = request.headers.get("x-user-id") or request.client.host
+        route_key = f"{request.method}:{request.url.path}"
+        decision = await self._limiter.allow(f"{user_key}:{route_key}")
+
+        if not decision.allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded"},
+                headers={
+                    "X-RateLimit-Limit": str(decision.capacity),
+                    "X-RateLimit-Remaining": str(decision.remaining),
+                },
+            )
+
+        resp: Response = await call_next(request)
+        resp.headers["X-RateLimit-Limit"] = str(decision.capacity)
+        resp.headers["X-RateLimit-Remaining"] = str(decision.remaining)
+        return resp
+
+
+# =========================================
+# File: backend/app/api/deps.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from typing import Annotated
+
+from fastapi import Depends, Header, HTTPException
+from fastapi.security import OAuth2PasswordBearer
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import decode_token
+from app.db.session import get_db_session
+from app.models.users import User, WorkspaceMembership
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+
+
+async def db_session() -> AsyncSession:
+    async for s in get_db_session():
+        yield s
+
+
+async def get_current_user(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    db: Annotated[AsyncSession, Depends(db_session)],
+) -> User:
+    try:
+        payload = decode_token(token)
+        user_id = uuid.UUID(payload["sub"])
+    except Exception as e:
+        raise HTTPException(status_code=401, detail="Invalid token") from e
+
+    res = await db.execute(select(User).where(User.id == user_id, User.is_active.is_(True)))
+    user = res.scalar_one_or_none()
+    if user is None:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+
+async def get_workspace_context(
+    x_workspace_id: Annotated[str | None, Header()] = None,
+) -> uuid.UUID:
+    if not x_workspace_id:
+        raise HTTPException(status_code=400, detail="Missing X-Workspace-Id header")
+    try:
+        return uuid.UUID(x_workspace_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail="Invalid workspace id") from e
+
+
+async def require_membership(
+    user: Annotated[User, Depends(get_current_user)],
+    workspace_id: Annotated[uuid.UUID, Depends(get_workspace_context)],
+    db: Annotated[AsyncSession, Depends(db_session)],
+) -> WorkspaceMembership:
+    res = await db.execute(
+        select(WorkspaceMembership).where(
+            WorkspaceMembership.user_id == user.id,
+            WorkspaceMembership.workspace_id == workspace_id,
+        )
+    )
+    membership = res.scalar_one_or_none()
+    if membership is None:
+        raise HTTPException(status_code=403, detail="Not a member of this workspace")
+    return membership
+
+
+def require_role(allowed: set[str]):
+    async def _dep(m: Annotated[WorkspaceMembership, Depends(require_membership)]) -> WorkspaceMembership:
+        if m.role not in allowed:
+            raise HTTPException(status_code=403, detail="Insufficient role")
+        return m
+
+    return _dep
+
+
+# =========================================
+# File: backend/app/services/dashboard_service.py
+# =========================================
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import settings
+from app.models.trading import PortfolioSnapshot, Position, Order, Trade
+from app.models.bots import Bot
+from app.schemas.dashboard import KPI
+
+
+def _fmt_delta(delta: float, currency: str) -> str:
+    sign = "+" if delta >= 0 else ""
+    sym = "$" if currency.upper() == "USD" else "€"
+    return f"{sign}{sym}{delta:,.2f}"
+
+
+def _fmt_pct(p: float) -> str:
+    sign = "+" if p >= 0 else ""
+    return f"{sign}{p:.2f}%"
+
+
+async def build_kpis(
+    db: AsyncSession,
+    workspace_id,
+    from_ts: datetime,
+    to_ts: datetime,
+    currency: str,
+) -> list[KPI]:
+    currency = currency.upper()
+    value_col = PortfolioSnapshot.total_value_usd if currency == "USD" else PortfolioSnapshot.total_value_eur
+
+    latest_q = (
+        select(PortfolioSnapshot)
+        .where(PortfolioSnapshot.workspace_id == workspace_id, PortfolioSnapshot.ts <= to_ts)
+        .order_by(PortfolioSnapshot.ts.desc())
+        .limit(1)
+    )
+    start_q = (
+        select(PortfolioSnapshot)
+        .where(PortfolioSnapshot.workspace_id == workspace_id, PortfolioSnapshot.ts >= from_ts)
+        .order_by(PortfolioSnapshot.ts.asc())
+        .limit(1)
+    )
+
+    latest = (await db.execute(latest_q)).scalar_one_or_none()
+    start = (await db.execute(start_q)).scalar_one_or_none()
+
+    latest_val = float(getattr(latest, value_col.key)) if latest else 0.0
+    start_val = float(getattr(start, value_col.key)) if start else 0.0
+
+    delta_abs = latest_val - start_val
+    delta_pct = (delta_abs / start_val * 100.0) if start_val else 0.0
+
+    positions_count = (await db.execute(
+        select(func.count()).select_from(Position).where(Position.workspace_id == workspace_id, Position.is_open.is_(True))
+    )).scalar_one()
+
+    orders_count = (await db.execute(
+        select(func.count()).select_from(Order).where(Order.workspace_id == workspace_id, Order.status == "open")
+    )).scalar_one()
+
+    bots_active = (await db.execute(
+        select(func.count()).select_from(Bot).where(Bot.workspace_id == workspace_id, Bot.status == "active")
+    )).scalar_one()
+
+    bots_total = (await db.execute(
+        select(func.count()).select_from(Bot).where(Bot.workspace_id == workspace_id)
+    )).scalar_one()
+
+    api_errors_24h = float(latest.metadata.get("api_errors_24h", 0.0)) if latest else 0.0
+    heartbeat_ok = float(latest.metadata.get("heartbeat_ok_pct_15m", 100.0)) if latest else 100.0
+
+    fees_range = float(latest.fees_paid) if latest else 0.0
+    slippage_p95 = float(latest.slippage_p95) if latest else 0.0
+    margin_usage = float(latest.margin_usage) if latest else 0.0
+
+    tooltip = f"Mark-to-market snapshots; FX provider={settings.fx_provider} EURUSD={settings.eurusd_rate}"
+
+    return [
+        KPI(
+            key="portfolio_value",
+            title=f"Portfolio Value ({currency})",
+            primary=latest_val,
+            secondary=f"{_fmt_delta(delta_abs, currency)} • {_fmt_pct(delta_pct)}",
+            tooltip=tooltip,
+        ),
+        KPI(
+            key="open_positions",
+            title="Open posities",
+            primary=int(positions_count),
+            secondary="Drill-down → Posities",
+        ),
+        KPI(
+            key="open_orders",
+            title="Open orders",
+            primary=int(orders_count),
+            secondary="Drill-down → Orders",
+        ),
+        KPI(
+            key="bots_active",
+            title="Actieve Bots",
+            primary=int(bots_active),
+            secondary=f"Totaal: {int(bots_total)}",
+        ),
+        KPI(
+            key="bot_health",
+            title="Bot Health",
+            primary=f"{heartbeat_ok:.1f}%",
+            secondary=f"API errors 24h: {api_errors_24h:.0f}",
+            status="ok" if heartbeat_ok >= 95 else "warn",
+        ),
+        KPI(
+            key="risk_margin",
+            title="Risk / Margin usage",
+            primary=f"{margin_usage:.1f}%",
+            secondary="At risk" if margin_usage >= 85 else None,
+            status="critical" if margin_usage >= 95 else ("warn" if margin_usage >= 85 else "ok"),
+        ),
+        KPI(
+            key="fees_paid",
+            title="Fees paid (range)",
+            primary=fees_range,
+            secondary="Maker vs taker: see Analytics",
+        ),
+        KPI(
+            key="slippage_p95",
+            title="Slippage p95 (range)",
+            primary=slippage_p95,
+            secondary="Avg/p95 in Analytics",
+        ),
+    ]
+
+
+async def equity_curve(db: AsyncSession, workspace_id, from_ts: datetime, to_ts: datetime, currency: str) -> list[dict]:
+    currency = currency.upper()
+    col = PortfolioSnapshot.total_value_usd if currency == "USD" else PortfolioSnapshot.total_value_eur
+    q = (
+        select(PortfolioSnapshot.ts, col.label("value"))
+        .where(PortfolioSnapshot.workspace_id == workspace_id, PortfolioSnapshot.ts.between(from_ts, to_ts))
+        .order_by(PortfolioSnapshot.ts.asc())
+    )
+    rows = (await db.execute(q)).all()
+    return [{"ts": ts.isoformat(), "value": float(v)} for ts, v in rows]
+
+
+async def exposure_by_asset(db: AsyncSession, workspace_id) -> list[dict]:
+    q = (
+        select(Position.symbol, func.sum(Position.qty * Position.mark_price).label("gross"))
+        .where(Position.workspace_id == workspace_id, Position.is_open.is_(True))
+        .group_by(Position.symbol)
+        .order_by(func.sum(Position.qty * Position.mark_price).desc())
+    )
+    rows = (await db.execute(q)).all()
+    items: list[dict] = []
+    for symbol, gross in rows:
+        items.append({"symbol": symbol, "gross": float(gross or 0), "net": float(gross or 0)})
+    return items
+
+
+async def pnl_breakdown(db: AsyncSession, workspace_id, mode: str) -> list[dict]:
+    # v1: realized PnL proxy = sum(trade qty*price) per bot (placeholder)
+    mode = mode.lower()
+    q = (
+        select(Trade.bot_id, func.sum(Trade.qty * Trade.price).label("v"))
+        .where(Trade.workspace_id == workspace_id)
+        .group_by(Trade.bot_id)
+        .order_by(func.sum(Trade.qty * Trade.price).desc())
+        .limit(10)
+    )
+    rows = (await db.execute(q)).all()
+    out: list[dict] = []
+    for bot_id, v in rows:
+        out.append({"label": str(bot_id) if bot_id else "Unassigned", "value": float(v or 0)})
+    if not out:
+        out = [{"label": "No data", "value": 0.0}]
+    return out
+
+
+async def drawdown_series(db: AsyncSession, workspace_id, from_ts: datetime, to_ts: datetime, currency: str) -> list[dict]:
+    points = await equity_curve(db, workspace_id, from_ts, to_ts, currency)
+    peak = 0.0
+    out: list[dict] = []
+    for p in points:
+        eq = float(p["value"])
+        peak = max(peak, eq)
+        dd = ((eq - peak) / peak) if peak else 0.0
+        out.append({"ts": p["ts"], "equity": eq, "drawdown": dd})
+    return out
+
+
+# =========================================
+# File: backend/app/services/freqtrade_runner.py
+# =========================================
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+@dataclass(frozen=True)
+class BacktestResult:
+    ok: bool
+    result: dict[str, Any]
+    logs: str
+
+
+class FreqtradeRunner:
+    """
+    Runs Freqtrade backtesting via CLI.
+    - If `freqtrade` binary is missing, returns a mock result (so dev env still runs).
+    """
+
+    def __init__(self, freqtrade_bin: str | None = None) -> None:
+        self.freqtrade_bin = freqtrade_bin or os.getenv("FREQTRADE_BIN", "freqtrade")
+
+    def run_backtest(self, timerange: str, config: dict[str, Any]) -> BacktestResult:
+        if shutil.which(self.freqtrade_bin) is None:
+            logs = "freqtrade binary not found; returning mock backtest result."
+            return BacktestResult(
+                ok=False,
+                result={
+                    "engine": "freqtrade",
+                    "timerange": timerange,
+                    "note": "Install freqtrade in worker image to run real backtests.",
+                },
+                logs=logs,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="backtest_") as td:
+            tdir = Path(td)
+            config_path = tdir / "config.json"
+            config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+            cmd = [
+                self.freqtrade_bin,
+                "backtesting",
+                "--config",
+                str(config_path),
+                "--timerange",
+                timerange,
+            ]
+
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            logs = (p.stdout or "") + "\n" + (p.stderr or "")
+            ok = p.returncode == 0
+
+            # We keep result as raw logs in v1; you can parse Freqtrade output later.
+            result = {"engine": "freqtrade", "timerange": timerange, "returncode": p.returncode}
+            return BacktestResult(ok=ok, result=result, logs=logs)
+
+
+# =========================================
+# File: backend/app/services/insights_service.py
+# =========================================
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import torch
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.alerts import Insight
+from app.models.bots import Bot
+from app.models.enums import IncidentSeverity
+from app.models.trading import ExchangeAccount
+
+
+def _safe_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _torch_anomaly_score(xs: list[float]) -> float:
+    """
+    Minimal PyTorch-based anomaly score (z-score of last point).
+    """
+    if len(xs) < 5:
+        return 0.0
+    t = torch.tensor(xs, dtype=torch.float32)
+    mu = torch.mean(t[:-1])
+    sigma = torch.std(t[:-1]) + 1e-6
+    z = (t[-1] - mu) / sigma
+    return float(torch.abs(z).item())
+
+
+async def compute_insights(db: AsyncSession, workspace_id) -> int:
+    # v1: re-generate insights (simple) each run
+    await db.execute(delete(Insight).where(Insight.workspace_id == workspace_id))
+
+    now = _safe_now()
+    cutoff = now - timedelta(minutes=15)
+
+    bots = (await db.execute(select(Bot).where(Bot.workspace_id == workspace_id))).scalars().all()
+    for b in bots:
+        if b.last_heartbeat is None or b.last_heartbeat < cutoff:
+            db.add(
+                Insight(
+                    workspace_id=workspace_id,
+                    kind="bot_heartbeat_missing",
+                    severity=IncidentSeverity.warning.value,
+                    title=f"Bot heartbeat missing: {b.name}",
+                    summary="No heartbeat in last 15 minutes.",
+                    recommended_action="Open Bot detail → Logs & Runs; verify exchange health; consider pause.",
+                    metadata={"bot_id": str(b.id)},
+                )
+            )
+
+    exs = (await db.execute(select(ExchangeAccount).where(ExchangeAccount.workspace_id == workspace_id))).scalars().all()
+    for ex in exs:
+        if (ex.rate_limit_usage or 0) >= 0.9:
+            db.add(
+                Insight(
+                    workspace_id=workspace_id,
+                    kind="rate_limit_near_cap",
+                    severity=IncidentSeverity.warning.value,
+                    title=f"Rate limit near cap: {ex.exchange_id}/{ex.account_label}",
+                    summary=f"Rate limit usage {(ex.rate_limit_usage or 0)*100:.0f}%.",
+                    recommended_action="Open Exchange Health → Rate limits; consider degraded mode rules.",
+                    metadata={"exchange_account_id": str(ex.id)},
+                )
+            )
+
+    await db.commit()
+    return len(bots) + len(exs)
+
+
+# =========================================
+# File: backend/app/services/exports_service.py
+# =========================================
+from __future__ import annotations
+
+import csv
+import io
+from datetime import datetime
+
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.trading import Position, Order, Trade
+
+
+async def export_positions_csv(db: AsyncSession, workspace_id) -> str:
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["id", "symbol", "side", "qty", "entry_price", "mark_price", "unrealized_pnl", "updated_at"])
+    rows = (await db.execute(select(Position).where(Position.workspace_id == workspace_id, Position.is_open.is_(True)))).scalars().all()
+    for p in rows:
+        w.writerow([p.id, p.symbol, p.side, p.qty, p.entry_price, p.mark_price, p.unrealized_pnl, p.updated_at])
+    return out.getvalue()
+
+
+async def export_orders_csv(db: AsyncSession, workspace_id) -> str:
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["id", "symbol", "type", "side", "price", "qty", "filled", "status", "created_at"])
+    rows = (await db.execute(select(Order).where(Order.workspace_id == workspace_id))).scalars().all()
+    for o in rows:
+        w.writerow([o.id, o.symbol, o.type, o.side, o.price, o.qty, o.filled, o.status, o.created_at])
+    return out.getvalue()
+
+
+async def export_trades_csv(db: AsyncSession, workspace_id) -> str:
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["id", "time", "symbol", "side", "price", "qty", "fee_asset", "fee_amount", "bot_id"])
+    rows = (await db.execute(select(Trade).where(Trade.workspace_id == workspace_id).order_by(Trade.time.desc()).limit(5000))).scalars().all()
+    for t in rows:
+        w.writerow([t.id, t.time, t.symbol, t.side, t.price, t.qty, t.fee_asset, t.fee_amount, t.bot_id])
+    return out.getvalue()
+
+
+async def export_basic_monthly_pdf(db: AsyncSession, workspace_id, year: int, month: int) -> bytes:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    c.setTitle("Monthly Statement")
+
+    c.drawString(50, 800, f"Monthly Statement — Workspace {workspace_id}")
+    c.drawString(50, 780, f"Month: {year:04d}-{month:02d}")
+    c.drawString(50, 760, f"Generated: {datetime.utcnow().isoformat()}Z")
+
+    c.drawString(50, 730, "Recent trades (top 50):")
+    trades = (await db.execute(
+        select(Trade).where(Trade.workspace_id == workspace_id).order_by(Trade.time.desc()).limit(50)
+    )).scalars().all()
+
+    y = 710
+    for t in trades:
+        line = f"{t.time.isoformat()}  {t.symbol}  {t.side}  qty={float(t.qty):g}  price={float(t.price):g}"
+        c.drawString(50, y, line[:110])
+        y -= 12
+        if y < 60:
+            c.showPage()
+            y = 800
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+# =========================================
+# File: backend/app/api/routers/system.py
+# =========================================
+from __future__ import annotations
+
+from fastapi import APIRouter
+
+from app.core.config import settings
+
+router = APIRouter(prefix="/api/system", tags=["system"])
+
+
+@router.get("/health")
+async def health() -> dict:
+    return {"status": "ok", "env": settings.app_env, "name": settings.app_name}
+
+
+@router.get("/version")
+async def version() -> dict:
+    return {"name": settings.app_name, "env": settings.app_env}
+
+
+# =========================================
+# File: backend/app/api/routers/auth.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, get_current_user, get_workspace_context, require_membership
+from app.core.security import create_access_token, verify_password
+from app.models.users import User, WorkspaceMembership
+from app.schemas.auth import LoginRequest, MeResponse, TokenResponse
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+@router.post("/login", response_model=TokenResponse)
+async def login(payload: LoginRequest, db: AsyncSession = Depends(db_session)) -> TokenResponse:
+    res = await db.execute(select(User).where(User.email == payload.email))
+    user = res.scalar_one_or_none()
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    # v1: pick first workspace membership; UI passes X-Workspace-Id anyway
+    m = (await db.execute(select(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id))).scalar_one_or_none()
+    if m is None:
+        raise HTTPException(status_code=403, detail="User has no workspace membership")
+
+    token = create_access_token(
+        subject=str(user.id),
+        claims={"workspace_id": str(m.workspace_id), "role": m.role},
+    )
+    return TokenResponse(access_token=token)
+
+
+@router.get("/me", response_model=MeResponse)
+async def me(
+    user: User = Depends(get_current_user),
+    membership: WorkspaceMembership = Depends(require_membership),
+) -> MeResponse:
+    return MeResponse(
+        user_id=user.id,
+        email=user.email,
+        workspace_id=membership.workspace_id,
+        role=membership.role,
+    )
+
+
+# =========================================
+# File: backend/app/api/routers/dashboard.py
+# =========================================
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, require_role, get_workspace_context
+from app.schemas.dashboard import (
+    DashboardKPIResponse,
+    DrawdownPoint,
+    DrawdownResponse,
+    EquityCurveResponse,
+    ExposureResponse,
+    PnLBreakdownResponse,
+)
+from app.services.dashboard_service import build_kpis, drawdown_series, equity_curve, exposure_by_asset, pnl_breakdown
+
+router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
+
+
+def _parse_dt(s: str) -> datetime:
+    # expects ISO8601
+    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+@router.get("/kpis", response_model=DashboardKPIResponse, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def kpis(
+    workspace_id=Depends(get_workspace_context),
+    db: AsyncSession = Depends(db_session),
+    currency: str = Query("USD"),
+    from_ts: str = Query(...),
+    to_ts: str = Query(...),
+) -> DashboardKPIResponse:
+    f = _parse_dt(from_ts)
+    t = _parse_dt(to_ts)
+    k = await build_kpis(db, workspace_id, f, t, currency)
+    return DashboardKPIResponse(currency=currency.upper(), from_ts=f, to_ts=t, kpis=k)
+
+
+@router.get("/equity-curve", response_model=EquityCurveResponse, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def equity(
+    workspace_id=Depends(get_workspace_context),
+    db: AsyncSession = Depends(db_session),
+    currency: str = Query("USD"),
+    from_ts: str = Query(...),
+    to_ts: str = Query(...),
+) -> EquityCurveResponse:
+    f = _parse_dt(from_ts)
+    t = _parse_dt(to_ts)
+    pts = await equity_curve(db, workspace_id, f, t, currency)
+    return EquityCurveResponse(currency=currency.upper(), points=pts)
+
+
+@router.get("/pnl-breakdown", response_model=PnLBreakdownResponse, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def pnl(
+    workspace_id=Depends(get_workspace_context),
+    db: AsyncSession = Depends(db_session),
+    mode: str = Query("by_bot"),
+) -> PnLBreakdownResponse:
+    items = await pnl_breakdown(db, workspace_id, mode)
+    return PnLBreakdownResponse(mode=mode, items=items)
+
+
+@router.get("/exposure-by-asset", response_model=ExposureResponse, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def exposure(
+    workspace_id=Depends(get_workspace_context),
+    db: AsyncSession = Depends(db_session),
+) -> ExposureResponse:
+    items = await exposure_by_asset(db, workspace_id)
+    return ExposureResponse(items=items)
+
+
+@router.get("/drawdown", response_model=DrawdownResponse, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def drawdown(
+    workspace_id=Depends(get_workspace_context),
+    db: AsyncSession = Depends(db_session),
+    currency: str = Query("USD"),
+    from_ts: str = Query(...),
+    to_ts: str = Query(...),
+) -> DrawdownResponse:
+    f = _parse_dt(from_ts)
+    t = _parse_dt(to_ts)
+    pts = await drawdown_series(db, workspace_id, f, t, currency)
+    return DrawdownResponse(
+        currency=currency.upper(),
+        points=[DrawdownPoint(ts=_parse_dt(p["ts"]), equity=p["equity"], drawdown=p["drawdown"]) for p in pts],
+    )
+
+
+# =========================================
+# File: backend/app/api/routers/trading.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, get_workspace_context, require_role
+from app.models.trading import Order, Position, Trade
+from app.schemas.trading import OrderRow, PositionRow, TradeRow
+
+router = APIRouter(prefix="/api/trading", tags=["trading"])
+
+
+@router.get("/positions/open", response_model=list[PositionRow], dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def open_positions(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> list[PositionRow]:
+    rows = (await db.execute(
+        select(Position).where(Position.workspace_id == workspace_id, Position.is_open.is_(True)).order_by(Position.updated_at.desc())
+    )).scalars().all()
+    return [
+        PositionRow(
+            id=p.id,
+            symbol=p.symbol,
+            side=p.side,
+            qty=float(p.qty),
+            entry_price=float(p.entry_price),
+            mark_price=float(p.mark_price),
+            unrealized_pnl=float(p.unrealized_pnl),
+            leverage=float(p.leverage) if p.leverage is not None else None,
+            margin_mode=p.margin_mode,
+            liq_price=float(p.liq_price) if p.liq_price is not None else None,
+            stop_price=float(p.stop_price) if p.stop_price is not None else None,
+            take_profit_price=float(p.take_profit_price) if p.take_profit_price is not None else None,
+            bot_id=p.linked_bot_id,
+            updated_at=p.updated_at,
+        )
+        for p in rows
+    ]
+
+
+@router.get("/orders/open", response_model=list[OrderRow], dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def open_orders(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> list[OrderRow]:
+    rows = (await db.execute(
+        select(Order).where(Order.workspace_id == workspace_id, Order.status == "open").order_by(Order.created_at.desc())
+    )).scalars().all()
+    return [
+        OrderRow(
+            id=o.id,
+            symbol=o.symbol,
+            type=o.type,
+            side=o.side,
+            price=float(o.price) if o.price is not None else None,
+            qty=float(o.qty),
+            filled=float(o.filled),
+            status=o.status,
+            reduce_only=o.reduce_only,
+            created_at=o.created_at,
+        )
+        for o in rows
+    ]
+
+
+@router.get("/trades/recent", response_model=list[TradeRow], dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def recent_trades(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> list[TradeRow]:
+    rows = (await db.execute(
+        select(Trade).where(Trade.workspace_id == workspace_id).order_by(Trade.time.desc()).limit(500)
+    )).scalars().all()
+    return [
+        TradeRow(
+            id=t.id,
+            time=t.time,
+            symbol=t.symbol,
+            side=t.side,
+            price=float(t.price),
+            qty=float(t.qty),
+            fee_asset=t.fee_asset,
+            fee_amount=float(t.fee_amount) if t.fee_amount is not None else None,
+            bot_id=t.bot_id,
+        )
+        for t in rows
+    ]
+
+
+@router.post("/orders/{order_id}/cancel", dependencies=[Depends(require_role({"admin", "trader"}))])
+async def cancel_order(order_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> dict:
+    # v1: DB-only cancel; in prod wire to exchange adapter + idempotency.
+    res = await db.execute(
+        update(Order)
+        .where(Order.id == order_id, Order.workspace_id == workspace_id)
+        .values(status="canceled")
+        .returning(Order.id)
+    )
+    if res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Order not found")
+    await db.commit()
+    return {"ok": True, "order_id": str(order_id)}
+
+
+@router.post("/positions/{position_id}/close", dependencies=[Depends(require_role({"admin", "trader"}))])
+async def close_position(position_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> dict:
+    # v1: DB-only; prod: exchange market/limit close with confirm + reduce-only option.
+    res = await db.execute(
+        update(Position)
+        .where(Position.id == position_id, Position.workspace_id == workspace_id)
+        .values(is_open=False)
+        .returning(Position.id)
+    )
+    if res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Position not found")
+    await db.commit()
+    return {"ok": True, "position_id": str(position_id)}
+
+
+# =========================================
+# File: backend/app/api/routers/bots.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, get_workspace_context, require_role
+from app.models.bots import Bot
+from app.schemas.bots import BotDetail, BotListItem
+
+router = APIRouter(prefix="/api/bots", tags=["bots"])
+
+
+@router.get("", response_model=list[BotListItem], dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def list_bots(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> list[BotListItem]:
+    bots = (await db.execute(select(Bot).where(Bot.workspace_id == workspace_id).order_by(Bot.updated_at.desc()))).scalars().all()
+    return [BotListItem(id=b.id, name=b.name, status=b.status, last_heartbeat=b.last_heartbeat) for b in bots]
+
+
+@router.get("/{bot_id}", response_model=BotDetail, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def bot_detail(bot_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> BotDetail:
+    b = (await db.execute(select(Bot).where(Bot.workspace_id == workspace_id, Bot.id == bot_id))).scalar_one_or_none()
+    if b is None:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    return BotDetail(
+        id=b.id,
+        name=b.name,
+        status=b.status,
+        strategy_id=b.strategy_id,
+        risk_profile=b.risk_profile,
+        execution_profile=b.execution_profile,
+        exchange_scope=b.exchange_scope,
+        universe=b.universe,
+        last_heartbeat=b.last_heartbeat,
+    )
+
+
+@router.post("/{bot_id}/pause", dependencies=[Depends(require_role({"admin", "trader"}))])
+async def pause_bot(bot_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> dict:
+    res = await db.execute(
+        update(Bot).where(Bot.workspace_id == workspace_id, Bot.id == bot_id).values(status="paused").returning(Bot.id)
+    )
+    if res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/{bot_id}/start", dependencies=[Depends(require_role({"admin", "trader"}))])
+async def start_bot(bot_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> dict:
+    res = await db.execute(
+        update(Bot).where(Bot.workspace_id == workspace_id, Bot.id == bot_id).values(status="active").returning(Bot.id)
+    )
+    if res.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    await db.commit()
+    return {"ok": True}
+
+
+# =========================================
+# File: backend/app/api/routers/insights.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, get_current_user, get_workspace_context, require_role
+from app.models.alerts import Insight, Task
+from app.schemas.insights import InsightRow, TaskRow
+
+router = APIRouter(prefix="/api/insights", tags=["insights"])
+
+
+@router.get("", response_model=list[InsightRow], dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def list_insights(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> list[InsightRow]:
+    rows = (await db.execute(select(Insight).where(Insight.workspace_id == workspace_id).order_by(Insight.created_at.desc()).limit(50))).scalars().all()
+    return [
+        InsightRow(
+            id=i.id,
+            kind=i.kind,
+            severity=i.severity,
+            title=i.title,
+            summary=i.summary,
+            recommended_action=i.recommended_action,
+            created_at=i.created_at,
+        )
+        for i in rows
+    ]
+
+
+@router.get("/tasks", response_model=list[TaskRow], dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def list_tasks(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> list[TaskRow]:
+    rows = (await db.execute(select(Task).where(Task.workspace_id == workspace_id).order_by(Task.created_at.desc()).limit(50))).scalars().all()
+    return [TaskRow(id=t.id, status=t.status, title=t.title, description=t.description, created_at=t.created_at) for t in rows]
+
+
+@router.delete("/{insight_id}", dependencies=[Depends(require_role({"admin", "trader"}))])
+async def dismiss_insight(insight_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> dict:
+    await db.execute(delete(Insight).where(Insight.workspace_id == workspace_id, Insight.id == insight_id))
+    await db.commit()
+    return {"ok": True}
+
+
+# =========================================
+# File: backend/app/api/routers/backtests.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from arq import create_pool
+from arq.connections import RedisSettings
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, get_current_user, get_workspace_context, require_role
+from app.core.config import settings
+from app.models.backtests import BacktestRun
+from app.schemas.backtests import BacktestCreateRequest, BacktestRunResponse
+
+router = APIRouter(prefix="/api/backtests", tags=["backtests"])
+
+
+@router.post("", response_model=BacktestRunResponse, dependencies=[Depends(require_role({"admin", "trader"}))])
+async def create_backtest(
+    payload: BacktestCreateRequest,
+    workspace_id=Depends(get_workspace_context),
+    user=Depends(get_current_user),
+    db: AsyncSession = Depends(db_session),
+) -> BacktestRunResponse:
+    run = BacktestRun(
+        workspace_id=workspace_id,
+        strategy_id=payload.strategy_id,
+        bot_id=payload.bot_id,
+        timerange=payload.timerange,
+        config=payload.config or {},
+        result={},
+        status="queued",
+        requested_by=user.id,
+    )
+    db.add(run)
+    await db.commit()
+    await db.refresh(run)
+
+    redis = await create_pool(RedisSettings.from_dsn(settings.redis_url))
+    await redis.enqueue_job("run_backtest_job", str(run.id))
+    await redis.close()
+
+    return BacktestRunResponse(
+        id=run.id,
+        status=run.status,
+        timerange=run.timerange,
+        created_at=run.created_at,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+        result=run.result,
+        logs=run.logs,
+    )
+
+
+@router.get("/{run_id}", response_model=BacktestRunResponse, dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def get_backtest(run_id: uuid.UUID, workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> BacktestRunResponse:
+    run = (await db.execute(select(BacktestRun).where(BacktestRun.workspace_id == workspace_id, BacktestRun.id == run_id))).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Backtest not found")
+    return BacktestRunResponse(
+        id=run.id,
+        status=run.status,
+        timerange=run.timerange,
+        created_at=run.created_at,
+        started_at=run.started_at,
+        finished_at=run.finished_at,
+        result=run.result,
+        logs=run.logs,
+    )
+
+
+# =========================================
+# File: backend/app/api/routers/exports.py
+# =========================================
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.deps import db_session, get_workspace_context, require_role
+from app.services.exports_service import (
+    export_basic_monthly_pdf,
+    export_orders_csv,
+    export_positions_csv,
+    export_trades_csv,
+)
+
+router = APIRouter(prefix="/api/exports", tags=["exports"])
+
+
+@router.get("/positions.csv", dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def positions_csv(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> Response:
+    csv_text = await export_positions_csv(db, workspace_id)
+    return Response(content=csv_text, media_type="text/csv")
+
+
+@router.get("/orders.csv", dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def orders_csv(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> Response:
+    csv_text = await export_orders_csv(db, workspace_id)
+    return Response(content=csv_text, media_type="text/csv")
+
+
+@router.get("/trades.csv", dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def trades_csv(workspace_id=Depends(get_workspace_context), db: AsyncSession = Depends(db_session)) -> Response:
+    csv_text = await export_trades_csv(db, workspace_id)
+    return Response(content=csv_text, media_type="text/csv")
+
+
+@router.get("/monthly.pdf", dependencies=[Depends(require_role({"admin", "trader", "viewer"}))])
+async def monthly_pdf(
+    workspace_id=Depends(get_workspace_context),
+    db: AsyncSession = Depends(db_session),
+    year: int = Query(...),
+    month: int = Query(...),
+) -> Response:
+    pdf = await export_basic_monthly_pdf(db, workspace_id, year, month)
+    return Response(content=pdf, media_type="application/pdf")
+
+
+# =========================================
+# File: backend/app/api/__init__.py
+# =========================================
+__all__ = []
+
+
+# =========================================
+# File: backend/app/main.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.routers import auth, backtests, bots, dashboard, exports, insights, system, trading
+from app.core.config import settings
+from app.core.security import hash_password
+from app.db.base import Base
+from app.db.session import AsyncSessionLocal, engine
+from app.middleware.rate_limit import RateLimitMiddleware
+from app.models.users import User, Workspace, WorkspaceMembership
+from app.models.enums import Role
+from app.models.trading import PortfolioSnapshot
+
+app = FastAPI(title=settings.app_name)
+
+app.add_middleware(RateLimitMiddleware)
+
+app.include_router(system.router)
+app.include_router(auth.router)
+app.include_router(dashboard.router)
+app.include_router(trading.router)
+app.include_router(bots.router)
+app.include_router(insights.router)
+app.include_router(backtests.router)
+app.include_router(exports.router)
+
+
+async def _ensure_schema() -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+
+async def _ensure_default_admin_and_workspace(session: AsyncSession) -> None:
+    res = await session.execute(select(User).where(User.email == settings.default_admin_email))
+    user = res.scalar_one_or_none()
+    if user is None:
+        user = User(email=settings.default_admin_email, password_hash=hash_password(settings.default_admin_password))
+        session.add(user)
+        await session.flush()
+
+    wres = await session.execute(select(Workspace).where(Workspace.name == "Default Workspace"))
+    ws = wres.scalar_one_or_none()
+    if ws is None:
+        ws = Workspace(name="Default Workspace")
+        session.add(ws)
+        await session.flush()
+
+    mres = await session.execute(
+        select(WorkspaceMembership).where(WorkspaceMembership.user_id == user.id, WorkspaceMembership.workspace_id == ws.id)
+    )
+    if mres.scalar_one_or_none() is None:
+        session.add(WorkspaceMembership(user_id=user.id, workspace_id=ws.id, role=Role.admin.value))
+
+    # Seed minimal snapshots (so dashboard charts render)
+    sres = await session.execute(select(PortfolioSnapshot).where(PortfolioSnapshot.workspace_id == ws.id).limit(1))
+    if sres.scalar_one_or_none() is None:
+        now = datetime.now(timezone.utc)
+        for i in range(30):
+            ts = now - timedelta(hours=30 - i)
+            session.add(
+                PortfolioSnapshot(
+                    workspace_id=ws.id,
+                    ts=ts,
+                    total_value_usd=10000 + i * 25,
+                    total_value_eur=(10000 + i * 25) / settings.eurusd_rate,
+                    fees_paid=i * 0.8,
+                    slippage_p95=0.02 + (i % 5) * 0.01,
+                    margin_usage=20 + (i % 10),
+                    gross_exposure=5000 + i * 10,
+                    net_exposure=2500 + i * 5,
+                    metadata={"api_errors_24h": 1, "heartbeat_ok_pct_15m": 99.0},
+                )
+            )
+
+    await session.commit()
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    if settings.create_schema_on_startup:
+        await _ensure_schema()
+
+    if settings.create_default_admin:
+        async with AsyncSessionLocal() as session:
+            await _ensure_default_admin_and_workspace(session)
+
+
+# =========================================
+# File: backend/app/api/routers/__init__.py
+# =========================================
+__all__ = []
+
+
+# =========================================
+# File: backend/app/worker/tasks.py
+# =========================================
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.session import AsyncSessionLocal
+from app.models.backtests import BacktestRun
+from app.services.freqtrade_runner import FreqtradeRunner
+from app.services.insights_service import compute_insights
+
+
+async def run_backtest_job(ctx, run_id: str) -> dict:
+    rid = uuid.UUID(run_id)
+    runner = FreqtradeRunner()
+
+    async with AsyncSessionLocal() as db:
+        run = (await db.execute(select(BacktestRun).where(BacktestRun.id == rid))).scalar_one_or_none()
+        if run is None:
+            return {"ok": False, "error": "BacktestRun not found"}
+
+        await db.execute(
+            update(BacktestRun).where(BacktestRun.id == rid).values(status="running", started_at=datetime.now(timezone.utc))
+        )
+        await db.commit()
+
+        bt = runner.run_backtest(timerange=run.timerange, config=run.config or {})
+        status = "success" if bt.ok else "failed"
+
+        await db.execute(
+            update(BacktestRun)
+            .where(BacktestRun.id == rid)
+            .values(
+                status=status,
+                finished_at=datetime.now(timezone.utc),
+                result=bt.result,
+                logs=bt.logs,
+            )
+        )
+        await db.commit()
+
+        return {"ok": bt.ok, "status": status}
+
+
+async def compute_insights_job(ctx, workspace_id: str) -> dict:
+    wid = uuid.UUID(workspace_id)
+    async with AsyncSessionLocal() as db:
+        count = await compute_insights(db, wid)
+        return {"ok": True, "count": count}
+
+
+# =========================================
+# File: backend/app/worker/worker_settings.py
+# =========================================
+from __future__ import annotations
+
+from arq.connections import RedisSettings
+
+from app.core.config import settings
+from app.worker.tasks import compute_insights_job, run_backtest_job
+
+
+class WorkerSettings:
+    redis_settings = RedisSettings.from_dsn(settings.redis_url)
+    functions = [run_backtest_job, compute_insights_job]
+    job_timeout = 60 * 60
+
+
+# =========================================
+# File: backend/alembic.ini
+# =========================================
+[alembic]
+script_location = alembic
+prepend_sys_path = .
+sqlalchemy.url = driver://user:pass@localhost/dbname
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level = INFO
+handlers = console
+
+[logger_sqlalchemy]
+level = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class = StreamHandler
+args = (sys.stderr,)
+level = NOTSET
+formatter = generic
+
+[formatter_generic]
+format = %(levelname)-5.5s [%(name)s] %(message)s
+
+
+# =========================================
+# File: backend/alembic/env.py
+# =========================================
+from __future__ import annotations
+
+from logging.config import fileConfig
+
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+
+from app.core.config import settings
+from app.db.base import Base  # noqa
+
+config = context.config
+fileConfig(config.config_file_name)
+
+target_metadata = Base.metadata
+
+
+def run_migrations_offline() -> None:
+    url = settings.database_url.replace("+asyncpg", "")
+    context.configure(url=url, target_metadata=target_metadata, literal_binds=True)
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    url = settings.database_url.replace("+asyncpg", "")
+    connectable = engine_from_config(
+        {"sqlalchemy.url": url},
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    with connectable.connect() as connection:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+
+
+# =========================================
+# File: backend/tests/test_health.py
+# =========================================
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+
+def test_health() -> None:
+    c = TestClient(app)
+    r = c.get("/api/system/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+
+# =========================================
+# File: frontend/Dockerfile
+# =========================================
+FROM node:20-alpine AS build
+WORKDIR /app
+COPY package.json package-lock.json* /app/
+RUN npm ci
+COPY . /app
+RUN npm run build
+
+FROM nginx:alpine
+COPY --from=build /app/dist/frontend /usr/share/nginx/html
+EXPOSE 80
+
+
+# =========================================
+# File: frontend/package.json
+# =========================================
+{
+  "name": "frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "start": "ng serve --host 0.0.0.0 --port 4200",
+    "build": "ng build"
+  },
+  "dependencies": {
+    "@angular/animations": "^17.3.0",
+    "@angular/common": "^17.3.0",
+    "@angular/compiler": "^17.3.0",
+    "@angular/core": "^17.3.0",
+    "@angular/forms": "^17.3.0",
+    "@angular/platform-browser": "^17.3.0",
+    "@angular/platform-browser-dynamic": "^17.3.0",
+    "@angular/router": "^17.3.0",
+    "@angular/cdk": "^17.3.0",
+    "@angular/material": "^17.3.0",
+    "rxjs": "^7.8.0",
+    "tslib": "^2.6.0",
+    "echarts": "^5.5.0",
+    "ngx-echarts": "^17.0.0"
+  },
+  "devDependencies": {
+    "@angular/cli": "^17.3.0",
+    "@angular/compiler-cli": "^17.3.0",
+    "typescript": "^5.3.0"
+  }
+}
+
+
+# =========================================
+# File: frontend/angular.json
+# =========================================
+{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "version": 1,
+  "projects": {
+    "frontend": {
+      "projectType": "application",
+      "root": "",
+      "sourceRoot": "src",
+      "architect": {
+        "build": {
+          "builder": "@angular-devkit/build-angular:application",
+          "options": {
+            "outputPath": "dist/frontend",
+            "index": "src/index.html",
+            "browser": "src/main.ts",
+            "polyfills": [],
+            "tsConfig": "tsconfig.app.json",
+            "styles": ["src/styles.scss"],
+            "assets": []
+          }
+        },
+        "serve": {
+          "builder": "@angular-devkit/build-angular:dev-server",
+          "options": {
+            "buildTarget": "frontend:build"
+          }
+        }
+      }
+    }
+  }
+}
+
+
+# =========================================
+# File: frontend/tsconfig.json
+# =========================================
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": false,
+    "module": "ES2022",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "types": []
+  }
+}
+
+
+# =========================================
+# File: frontend/tsconfig.app.json
+# =========================================
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "./out-tsc/app",
+    "types": []
+  },
+  "files": ["src/main.ts"]
+}
+
+
+# =========================================
+# File: frontend/src/index.html
+# =========================================
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Trading Desktop</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body class="mat-typography">
+    <app-root></app-root>
+  </body>
+</html>
+
+
+# =========================================
+# File: frontend/src/styles.scss
+# =========================================
+html, body { height: 100%; }
+body { margin: 0; }
+
+:root {
+  --dense-row-height: 28px;
+}
+
+.dense-table {
+  font-size: 12px;
+}
+
+.kpi-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(12, 1fr);
+}
+
+.kpi-card {
+  grid-column: span 3;
+}
+
+@media (max-width: 1400px) {
+  .kpi-card { grid-column: span 4; }
+}
+@media (max-width: 1000px) {
+  .kpi-card { grid-column: span 6; }
+}
+
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 12px;
+}
+
+.grid-span-8 { grid-column: span 8; }
+.grid-span-12 { grid-column: span 12; }
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.skeleton {
+  border-radius: 8px;
+  background: linear-gradient(90deg, rgba(0,0,0,0.06), rgba(0,0,0,0.12), rgba(0,0,0,0.06));
+  background-size: 200% 100%;
+  animation: shimmer 1.2s infinite;
+}
+
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.skeleton-line { height: 14px; margin: 8px 0; }
+.skeleton-block { height: 220px; }
+
+.sticky-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+}
+
+
+# =========================================
+# File: frontend/src/main.ts
+# =========================================
+import { bootstrapApplication } from '@angular/platform-browser';
+import { provideHttpClient, withInterceptors } from '@angular/common/http';
+import { provideRouter } from '@angular/router';
+import { provideAnimations } from '@angular/platform-browser/animations';
+
+import { AppComponent } from './app/app.component';
+import { routes } from './app/app.routes';
+
+bootstrapApplication(AppComponent, {
+  providers: [
+    provideAnimations(),
+    provideRouter(routes),
+    provideHttpClient(),
+  ],
+}).catch((err) => console.error(err));
+
+
+# =========================================
+# File: frontend/src/app/app.routes.ts
+# =========================================
+import { Routes } from '@angular/router';
+import { DashboardComponent } from './features/dashboard/dashboard.component';
+
+export const routes: Routes = [
+  { path: '', component: DashboardComponent },
+  { path: '**', redirectTo: '' },
+];
+
+
+# =========================================
+# File: frontend/src/app/core/models.ts
+# =========================================
+export type Currency = 'USD' | 'EUR';
+
+export interface KPI {
+  key: string;
+  title: string;
+  primary: number | string;
+  secondary?: string | null;
+  status?: string | null;
+  tooltip?: string | null;
+}
+
+export interface DashboardKpisResponse {
+  currency: Currency;
+  from_ts: string;
+  to_ts: string;
+  kpis: KPI[];
+}
+
+export interface EquityPoint {
+  ts: string;
+  value: number;
+}
+
+export interface EquityCurveResponse {
+  currency: Currency;
+  points: EquityPoint[];
+}
+
+export interface ExposureItem {
+  symbol: string;
+  gross: number;
+  net: number;
+}
+
+export interface ExposureResponse {
+  items: ExposureItem[];
+}
+
+export interface PnLBreakdownItem {
+  label: string;
+  value: number;
+}
+
+export interface PnLBreakdownResponse {
+  mode: string;
+  items: PnLBreakdownItem[];
+}
+
+export interface PositionRow {
+  id: string;
+  symbol: string;
+  side: string;
+  qty: number;
+  entry_price: number;
+  mark_price: number;
+  unrealized_pnl: number;
+  leverage?: number | null;
+  margin_mode?: string | null;
+  liq_price?: number | null;
+  stop_price?: number | null;
+  take_profit_price?: number | null;
+  bot_id?: string | null;
+  updated_at?: string | null;
+}
+
+export interface OrderRow {
+  id: string;
+  symbol: string;
+  type: string;
+  side: string;
+  price?: number | null;
+  qty: number;
+  filled: number;
+  status: string;
+  reduce_only: boolean;
+  created_at: string;
+}
+
+export interface TradeRow {
+  id: string;
+  time: string;
+  symbol: string;
+  side: string;
+  price: number;
+  qty: number;
+  fee_asset?: string | null;
+  fee_amount?: number | null;
+  bot_id?: string | null;
+}
+
+export interface InsightRow {
+  id: string;
+  kind: string;
+  severity: string;
+  title: string;
+  summary?: string | null;
+  recommended_action?: string | null;
+  created_at: string;
+}
+
+export interface TaskRow {
+  id: string;
+  status: string;
+  title: string;
+  description?: string | null;
+  created_at: string;
+}
+
+
+# =========================================
+# File: frontend/src/app/core/app-state.service.ts
+# =========================================
+import { Injectable } from '@angular/core';
+import { BehaviorSubject } from 'rxjs';
+import { Currency } from './models';
+
+export interface DateRange {
+  from: Date;
+  to: Date;
+}
+
+@Injectable({ providedIn: 'root' })
+export class AppStateService {
+  readonly currency$ = new BehaviorSubject<Currency>('USD');
+  readonly scope$ = new BehaviorSubject<string>('Default Workspace');
+  readonly query$ = new BehaviorSubject<string>('');
+
+  readonly dateRange$ = new BehaviorSubject<DateRange>({
+    from: new Date(Date.now() - 24 * 3600 * 1000),
+    to: new Date(),
+  });
+
+  setCurrency(c: Currency) { this.currency$.next(c); }
+  toggleCurrency() { this.currency$.next(this.currency$.value === 'USD' ? 'EUR' : 'USD'); }
+
+  setDateRange(from: Date, to: Date) { this.dateRange$.next({ from, to }); }
+  setQuery(q: string) { this.query$.next(q); }
+}
+
+
+# =========================================
+# File: frontend/src/app/core/api.ts
+# =========================================
+import { Injectable } from '@angular/core';
+import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
+import {
+  Currency,
+  DashboardKpisResponse,
+  EquityCurveResponse,
+  ExposureResponse,
+  PnLBreakdownResponse,
+  PositionRow,
+  OrderRow,
+  TradeRow,
+  InsightRow,
+  TaskRow
+} from './models';
+
+function iso(d: Date): string {
+  return d.toISOString();
+}
+
+@Injectable({ providedIn: 'root' })
+export class ApiService {
+  private readonly baseUrl = (window as any).__API_BASE_URL__ ?? 'http://localhost:8000';
+  private readonly headers = new HttpHeaders({
+    // v1 dev defaults (seeded admin/workspace):
+    Authorization: 'Bearer ' + (localStorage.getItem('access_token') ?? ''),
+    'X-Workspace-Id': localStorage.getItem('workspace_id') ?? '', // set after login
+  });
+
+  constructor(private readonly http: HttpClient) {}
+
+  dashboardKpis(currency: Currency, from: Date, to: Date) {
+    const params = new HttpParams().set('currency', currency).set('from_ts', iso(from)).set('to_ts', iso(to));
+    return this.http.get<DashboardKpisResponse>(`${this.baseUrl}/api/dashboard/kpis`, { params, headers: this.headers });
+  }
+
+  equityCurve(currency: Currency, from: Date, to: Date) {
+    const params = new HttpParams().set('currency', currency).set('from_ts', iso(from)).set('to_ts', iso(to));
+    return this.http.get<EquityCurveResponse>(`${this.baseUrl}/api/dashboard/equity-curve`, { params, headers: this.headers });
+  }
+
+  pnlBreakdown(mode: string) {
+    const params = new HttpParams().set('mode', mode);
+    return this.http.get<PnLBreakdownResponse>(`${this.baseUrl}/api/dashboard/pnl-breakdown`, { params, headers: this.headers });
+  }
+
+  exposureByAsset() {
+    return this.http.get<ExposureResponse>(`${this.baseUrl}/api/dashboard/exposure-by-asset`, { headers: this.headers });
+  }
+
+  openPositions() {
+    return this.http.get<PositionRow[]>(`${this.baseUrl}/api/trading/positions/open`, { headers: this.headers });
+  }
+
+  openOrders() {
+    return this.http.get<OrderRow[]>(`${this.baseUrl}/api/trading/orders/open`, { headers: this.headers });
+  }
+
+  recentTrades() {
+    return this.http.get<TradeRow[]>(`${this.baseUrl}/api/trading/trades/recent`, { headers: this.headers });
+  }
+
+  insights() {
+    return this.http.get<InsightRow[]>(`${this.baseUrl}/api/insights`, { headers: this.headers });
+  }
+
+  tasks() {
+    return this.http.get<TaskRow[]>(`${this.baseUrl}/api/insights/tasks`, { headers: this.headers });
+  }
+}
+
+
+# =========================================
+# File: frontend/src/app/shared/command-palette/command-palette.component.ts
+# =========================================
+import { Component, Inject } from '@angular/core';
+import { FormControl, ReactiveFormsModule } from '@angular/forms';
+import { MAT_DIALOG_DATA, MatDialogModule, MatDialogRef } from '@angular/material/dialog';
+import { MatListModule } from '@angular/material/list';
+import { MatInputModule } from '@angular/material/input';
+import { CommonModule } from '@angular/common';
+
+export interface PaletteAction {
+  id: string;
+  title: string;
+  hint?: string;
+  run: () => void;
+}
+
+@Component({
+  standalone: true,
+  selector: 'app-command-palette',
+  imports: [CommonModule, ReactiveFormsModule, MatDialogModule, MatListModule, MatInputModule],
+  template: `
+    <h2 mat-dialog-title>Command Palette</h2>
+    <div mat-dialog-content>
+      <mat-form-field style="width: 100%;">
+        <input matInput [formControl]="q" placeholder="Type a command…" autofocus />
+      </mat-form-field>
+
+      <mat-nav-list>
+        <a mat-list-item *ngFor="let a of filtered()" (click)="exec(a)">
+          <div matLine>{{ a.title }}</div>
+          <div matLine style="opacity:.7; font-size:12px;" *ngIf="a.hint">{{ a.hint }}</div>
+        </a>
+      </mat-nav-list>
+    </div>
+  `,
+})
+export class CommandPaletteComponent {
+  q = new FormControl<string>('', { nonNullable: true });
+
+  constructor(
+    @Inject(MAT_DIALOG_DATA) public data: { actions: PaletteAction[] },
+    private readonly ref: MatDialogRef<CommandPaletteComponent>,
+  ) {}
+
+  filtered(): PaletteAction[] {
+    const t = this.q.value.toLowerCase().trim();
+    if (!t) return this.data.actions;
+    return this.data.actions.filter((a) => a.title.toLowerCase().includes(t) || (a.hint ?? '').toLowerCase().includes(t));
+  }
+
+  exec(a: PaletteAction) {
+    a.run();
+    this.ref.close();
+  }
+}
+
+
+# =========================================
+# File: frontend/src/app/features/dashboard/dashboard.component.ts
+# =========================================
+import { Component, OnDestroy, OnInit } from '@angular/core';
+import { CommonModule } from '@angular/common';
+import { Subscription, combineLatest } from 'rxjs';
+
+import { MatCardModule } from '@angular/material/card';
+import { MatChipsModule } from '@angular/material/chips';
+import { MatTableModule } from '@angular/material/table';
+import { MatBadgeModule } from '@angular/material/badge';
+import { MatProgressBarModule } from '@angular/material/progress-bar';
+import { ScrollingModule } from '@angular/cdk/scrolling';
+import { NgxEchartsModule } from 'ngx-echarts';
+
+import { ApiService } from '../../core/api';
+import { AppStateService } from '../../core/app-state.service';
+import { KPI, PositionRow, OrderRow, TradeRow, InsightRow, TaskRow } from '../../core/models';
+
+@Component({
+  standalone: true,
+  selector: 'app-dashboard',
+  imports: [
+    CommonModule,
+    MatCardModule,
+    MatChipsModule,
+    MatTableModule,
+    MatBadgeModule,
+    MatProgressBarModule,
+    ScrollingModule,
+    NgxEchartsModule,
+  ],
+  templateUrl: './dashboard.component.html',
+  styleUrl: './dashboard.component.scss',
+})
+export class DashboardComponent implements OnInit, OnDestroy {
+  private sub = new Subscription();
+
+  loading = true;
+  error: string | null = null;
+
+  kpis: KPI[] = [];
+  positions: PositionRow[] = [];
+  orders: OrderRow[] = [];
+  trades: TradeRow[] = [];
+  insights: InsightRow[] = [];
+  tasks: TaskRow[] = [];
+
+  equityOption: any = null;
+  exposureOption: any = null;
+  pnlOption: any = null;
+
+  readonly posCols = ['symbol', 'side', 'qty', 'entry', 'mark', 'upnl', 'bot'];
+  readonly ordCols = ['symbol', 'type', 'side', 'price', 'qty', 'filled', 'status'];
+  readonly trdCols = ['time', 'symbol', 'side', 'price', 'qty', 'fee'];
+
+  constructor(private readonly api: ApiService, public readonly state: AppStateService) {}
+
+  ngOnInit(): void {
+    this.sub.add(
+      combineLatest([this.state.currency$, this.state.dateRange$]).subscribe({
+        next: ([currency, range]) => {
+          this.refresh(currency, range.from, range.to);
+        },
+      })
+    );
+  }
+
+  ngOnDestroy(): void {
+    this.sub.unsubscribe();
+  }
+
+  private refresh(currency: any, from: Date, to: Date) {
+    this.loading = true;
+    this.error = null;
+
+    this.sub.add(
+      this.api.dashboardKpis(currency, from, to).subscribe({
+        next: (r) => (this.kpis = r.kpis),
+        error: () => (this.error = 'Failed to load KPIs'),
+      })
+    );
+
+    this.sub.add(
+      this.api.equityCurve(currency, from, to).subscribe({
+        next: (r) => {
+          this.equityOption = {
+            tooltip: { trigger: 'axis' },
+            toolbox: { feature: { saveAsImage: {} } },
+            dataZoom: [{ type: 'inside' }, { type: 'slider' }],
+            xAxis: { type: 'category', data: r.points.map((p) => p.ts) },
+            yAxis: { type: 'value' },
+            series: [{ type: 'line', data: r.points.map((p) => p.value), smooth: true }],
+          };
+        },
+        error: () => (this.error = 'Failed to load equity curve'),
+      })
+    );
+
+    this.sub.add(
+      this.api.exposureByAsset().subscribe({
+        next: (r) => {
+          this.exposureOption = {
+            tooltip: { trigger: 'axis' },
+            toolbox: { feature: { saveAsImage: {} } },
+            xAxis: { type: 'category', data: r.items.map((i) => i.symbol) },
+            yAxis: { type: 'value' },
+            series: [{ type: 'bar', data: r.items.map((i) => i.gross) }],
+          };
+        },
+      })
+    );
+
+    this.sub.add(
+      this.api.pnlBreakdown('by_bot').subscribe({
+        next: (r) => {
+          this.pnlOption = {
+            tooltip: { trigger: 'item' },
+            toolbox: { feature: { saveAsImage: {} } },
+            series: [
+              {
+                type: 'pie',
+                radius: '70%',
+                data: r.items.map((i) => ({ name: i.label, value: i.value })),
+              },
+            ],
+          };
+        },
+      })
+    );
+
+    this.sub.add(this.api.openPositions().subscribe({ next: (r) => (this.positions = r) }));
+    this.sub.add(this.api.openOrders().subscribe({ next: (r) => (this.orders = r) }));
+    this.sub.add(this.api.recentTrades().subscribe({ next: (r) => (this.trades = r) }));
+
+    this.sub.add(this.api.insights().subscribe({ next: (r) => (this.insights = r) }));
+    this.sub.add(this.api.tasks().subscribe({ next: (r) => (this.tasks = r) }));
+
+    // cheap completion heuristic:
+    setTimeout(() => (this.loading = false), 450);
+  }
+
+  statusChip(k: KPI): string {
+    if (!k.status) return 'info';
+    return k.status;
+  }
+}
+
+
+# =========================================
+# File: frontend/src/app/features/dashboard/dashboard.component.html
+# =========================================
+<div *ngIf="error" style="padding:12px;">
+  <mat-card>
+    <mat-card-title>Error</mat-card-title>
+    <mat-card-content>{{ error }}</mat-card-content>
+  </mat-card>
+</div>
+
+<div *ngIf="loading && !error" style="padding: 12px;">
+  <div class="kpi-grid">
+    <mat-card class="kpi-card" *ngFor="let _ of [1,2,3,4,5,6,7,8]">
+      <mat-card-content>
+        <div class="skeleton skeleton-line" style="width: 60%;"></div>
+        <div class="skeleton skeleton-line" style="width: 40%;"></div>
+        <div class="skeleton skeleton-line" style="width: 80%;"></div>
+      </mat-card-content>
+    </mat-card>
+  </div>
+
+  <div class="dashboard-grid" style="margin-top:12px;">
+    <mat-card class="grid-span-8"><mat-card-content><div class="skeleton skeleton-block"></div></mat-card-content></mat-card>
+    <mat-card class="grid-span-4"><mat-card-content><div class="skeleton skeleton-block"></div></mat-card-content></mat-card>
+    <mat-card class="grid-span-12"><mat-card-content><div class="skeleton skeleton-block"></div></mat-card-content></mat-card>
+  </div>
+</div>
+
+<div *ngIf="!loading && !error" style="padding: 12px;">
+  <!-- Row 1: KPI cards -->
+  <div class="kpi-grid">
+    <mat-card class="kpi-card" *ngFor="let k of kpis">
+      <mat-card-content>
+        <div class="card-title-row">
+          <div style="font-weight: 600;">{{ k.title }}</div>
+          <mat-chip-set>
+            <mat-chip [matBadge]="''" [matBadgeHidden]="true">{{ statusChip(k) }}</mat-chip>
+          </mat-chip-set>
+        </div>
+        <div style="font-size: 22px; font-weight: 700; margin-top: 6px;">
+          {{ k.primary }}
+        </div>
+        <div style="opacity: .75; font-size: 12px;" *ngIf="k.secondary">{{ k.secondary }}</div>
+        <div style="opacity: .65; font-size: 11px;" *ngIf="k.tooltip">{{ k.tooltip }}</div>
+      </mat-card-content>
+    </mat-card>
+  </div>
+
+  <!-- Row 2: Charts -->
+  <div class="dashboard-grid" style="margin-top:12px;">
+    <mat-card class="grid-span-8">
+      <mat-card-content>
+        <div class="card-title-row">
+          <div style="font-weight:600;">Equity Curve</div>
+          <div style="opacity:.7; font-size:12px;">Zoom/pan + export via chart toolbox</div>
+        </div>
+        <div echarts [options]="equityOption" style="height: 260px;" *ngIf="equityOption"></div>
+        <div *ngIf="!equityOption">No equity data.</div>
+      </mat-card-content>
+    </mat-card>
+
+    <mat-card class="grid-span-4">
+      <mat-card-content>
+        <div style="font-weight:600; margin-bottom: 8px;">PnL Breakdown</div>
+        <div echarts [options]="pnlOption" style="height: 260px;" *ngIf="pnlOption"></div>
+        <div *ngIf="!pnlOption">No PnL breakdown.</div>
+      </mat-card-content>
+    </mat-card>
+
+    <mat-card class="grid-span-8">
+      <mat-card-content>
+        <div style="font-weight:600; margin-bottom: 8px;">Exposure by Asset</div>
+        <div echarts [options]="exposureOption" style="height: 260px;" *ngIf="exposureOption"></div>
+        <div *ngIf="!exposureOption">No exposure data.</div>
+      </mat-card-content>
+    </mat-card>
+
+    <mat-card class="grid-span-4">
+      <mat-card-content>
+        <div style="font-weight:600;">Insights & Tasks</div>
+
+        <div style="margin-top: 10px;">
+          <div style="opacity:.75; font-size: 12px; font-weight:600;">Auto insights</div>
+          <div *ngIf="insights.length === 0" style="opacity:.7; font-size:12px;">No insights.</div>
+          <div *ngFor="let i of insights" style="margin-top: 8px;">
+            <mat-chip-set>
+              <mat-chip>{{ i.severity }}</mat-chip>
+              <mat-chip>{{ i.kind }}</mat-chip>
+            </mat-chip-set>
+            <div style="font-weight:600; margin-top:4px;">{{ i.title }}</div>
+            <div style="opacity:.75; font-size:12px;" *ngIf="i.summary">{{ i.summary }}</div>
+          </div>
+        </div>
+
+        <div style="margin-top: 14px;">
+          <div style="opacity:.75; font-size: 12px; font-weight:600;">Tasks</div>
+          <div *ngIf="tasks.length === 0" style="opacity:.7; font-size:12px;">No tasks.</div>
+          <div *ngFor="let t of tasks" style="margin-top: 8px;">
+            <mat-chip-set>
+              <mat-chip>{{ t.status }}</mat-chip>
+            </mat-chip-set>
+            <div style="font-weight:600; margin-top:4px;">{{ t.title }}</div>
+            <div style="opacity:.75; font-size:12px;" *ngIf="t.description">{{ t.description }}</div>
+          </div>
+        </div>
+      </mat-card-content>
+    </mat-card>
+  </div>
+
+  <!-- Row 3: Tables -->
+  <div class="dashboard-grid" style="margin-top:12px;">
+    <mat-card class="grid-span-12">
+      <mat-card-content>
+        <div style="font-weight:600; margin-bottom: 8px;">Open posities</div>
+
+        <cdk-virtual-scroll-viewport itemSize="28" style="height: 240px; width: 100%; border-radius: 8px;">
+          <table class="dense-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th align="left">Symbol</th>
+                <th align="left">Side</th>
+                <th align="right">Size</th>
+                <th align="right">Entry</th>
+                <th align="right">Mark</th>
+                <th align="right">uPnL</th>
+                <th align="left">Bot</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *cdkVirtualFor="let p of positions">
+                <td>{{ p.symbol }}</td>
+                <td>{{ p.side }}</td>
+                <td align="right">{{ p.qty }}</td>
+                <td align="right">{{ p.entry_price }}</td>
+                <td align="right">{{ p.mark_price }}</td>
+                <td align="right">{{ p.unrealized_pnl }}</td>
+                <td style="opacity:.8; font-size:12px;">{{ p.bot_id || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </cdk-virtual-scroll-viewport>
+
+        <div *ngIf="positions.length === 0" style="opacity:.7; font-size:12px; margin-top:8px;">
+          Empty state: no open positions in current scope.
+        </div>
+      </mat-card-content>
+    </mat-card>
+
+    <mat-card class="grid-span-12">
+      <mat-card-content>
+        <div style="font-weight:600; margin-bottom: 8px;">Open orders</div>
+        <cdk-virtual-scroll-viewport itemSize="28" style="height: 200px; width: 100%; border-radius: 8px;">
+          <table class="dense-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th align="left">Symbol</th>
+                <th align="left">Type</th>
+                <th align="left">Side</th>
+                <th align="right">Price</th>
+                <th align="right">Qty</th>
+                <th align="right">Filled</th>
+                <th align="left">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *cdkVirtualFor="let o of orders">
+                <td>{{ o.symbol }}</td>
+                <td>{{ o.type }}</td>
+                <td>{{ o.side }}</td>
+                <td align="right">{{ o.price ?? '—' }}</td>
+                <td align="right">{{ o.qty }}</td>
+                <td align="right">{{ o.filled }}</td>
+                <td>{{ o.status }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </cdk-virtual-scroll-viewport>
+      </mat-card-content>
+    </mat-card>
+
+    <mat-card class="grid-span-12">
+      <mat-card-content>
+        <div style="font-weight:600; margin-bottom: 8px;">Recent trades</div>
+        <cdk-virtual-scroll-viewport itemSize="28" style="height: 200px; width: 100%; border-radius: 8px;">
+          <table class="dense-table" style="width:100%;">
+            <thead>
+              <tr>
+                <th align="left">Time</th>
+                <th align="left">Symbol</th>
+                <th align="left">Side</th>
+                <th align="right">Price</th>
+                <th align="right">Qty</th>
+                <th align="left">Fee</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr *cdkVirtualFor="let t of trades">
+                <td style="opacity:.8; font-size:12px;">{{ t.time }}</td>
+                <td>{{ t.symbol }}</td>
+                <td>{{ t.side }}</td>
+                <td align="right">{{ t.price }}</td>
+                <td align="right">{{ t.qty }}</td>
+                <td style="opacity:.8; font-size:12px;">{{ t.fee_asset ?? '—' }} {{ t.fee_amount ?? '' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </cdk-virtual-scroll-viewport>
+      </mat-card-content>
+    </mat-card>
+  </div>
+</div>
+
+
+# =========================================
+# File: frontend/src/app/features/dashboard/dashboard.component.scss
+# =========================================
+:host { display: block; }
+
+
+# =========================================
+# File: frontend/src/app/app.component.ts
+# =========================================
+import { Component, HostListener } from '@angular/core';
+import { RouterOutlet } from '@angular/router';
+import { CommonModule } from '@angular/common';
+
+import { MatSidenavModule } from '@angular/material/sidenav';
+import { MatToolbarModule } from '@angular/material/toolbar';
+import { MatListModule } from '@angular/material/list';
+import { MatIconModule } from '@angular/material/icon';
+import { MatButtonModule } from '@angular/material/button';
+import { MatButtonToggleModule } from '@angular/material/button-toggle';
+import { MatInputModule } from '@angular/material/input';
+import { MatDatepickerModule } from '@angular/material/datepicker';
+import { MatNativeDateModule } from '@angular/material/core';
+import { MatDialog, MatDialogModule } from '@angular/material/dialog';
+import { MatChipsModule } from '@angular/material/chips';
+import { FormsModule } from '@angular/forms';
+
+import { AppStateService } from './core/app-state.service';
+import { CommandPaletteComponent, PaletteAction } from './shared/command-palette/command-palette.component';
+
+@Component({
+  standalone: true,
+  selector: 'app-root',
+  imports: [
+    CommonModule,
+    RouterOutlet,
+    FormsModule,
+    MatSidenavModule,
+    MatToolbarModule,
+    MatListModule,
+    MatIconModule,
+    MatButtonModule,
+    MatButtonToggleModule,
+    MatInputModule,
+    MatDatepickerModule,
+    MatNativeDateModule,
+    MatDialogModule,
+    MatChipsModule,
+  ],
+  template: `
+    <mat-sidenav-container style="height: 100vh;">
+      <!-- Left: permanent nav -->
+      <mat-sidenav mode="side" opened style="width: 260px;">
+        <div style="padding: 14px; font-weight: 800;">Trading Desktop</div>
+        <mat-nav-list>
+          <a mat-list-item routerLink="/">Dashboard</a>
+          <a mat-list-item> Bots</a>
+          <a mat-list-item> Portfolio</a>
+          <a mat-list-item> Posities & Orders</a>
+          <a mat-list-item> Beurskoppelingen</a>
+          <a mat-list-item> Risk & Limits</a>
+          <a mat-list-item> Alerts & Automations</a>
+          <a mat-list-item> Rapporten & Exports</a>
+          <a mat-list-item> Admin & Security</a>
+          <a mat-list-item> Settings</a>
+          <a mat-list-item> Help</a>
+        </mat-nav-list>
+      </mat-sidenav>
+
+      <!-- Right: insights rail (pinned) -->
+      <mat-sidenav position="end" mode="side" opened style="width: 360px;">
+        <div style="padding: 14px; font-weight: 700;">Insights & Tasks</div>
+        <div style="padding: 0 14px; opacity:.7; font-size: 12px;">
+          Pinned right rail (desktop)
+        </div>
+        <div style="padding: 14px;">
+          <mat-chip-set>
+            <mat-chip>Alerts</mat-chip>
+            <mat-chip>Anomalies</mat-chip>
+            <mat-chip>Health</mat-chip>
+          </mat-chip-set>
+          <div style="opacity:.7; font-size: 12px; margin-top: 10px;">
+            (In v1: dashboard page renders full content inside main canvas; rail is global container.)
+          </div>
+        </div>
+      </mat-sidenav>
+
+      <mat-sidenav-content>
+        <!-- Top app bar -->
+        <mat-toolbar class="sticky-topbar">
+          <button mat-icon-button (click)="openPalette()"><mat-icon>search</mat-icon></button>
+
+          <div style="font-weight: 700; margin-right: 12px;">Overview</div>
+
+          <mat-form-field style="width: 220px; margin-right: 12px;">
+            <input matInput placeholder="Search" [(ngModel)]="query" (ngModelChange)="state.setQuery($event)" />
+          </mat-form-field>
+
+          <mat-form-field style="width: 280px; margin-right: 12px;">
+            <mat-date-range-input [rangePicker]="picker">
+              <input matStartDate placeholder="From" [(ngModel)]="fromDate" />
+              <input matEndDate placeholder="To" [(ngModel)]="toDate" />
+            </mat-date-range-input>
+            <mat-datepicker-toggle matIconSuffix [for]="picker"></mat-datepicker-toggle>
+            <mat-date-range-picker #picker (closed)="applyRange()"></mat-date-range-picker>
+          </mat-form-field>
+
+          <mat-button-toggle-group [value]="currency" (change)="setCurrency($event.value)">
+            <mat-button-toggle value="USD">USD</mat-button-toggle>
+            <mat-button-toggle value="EUR">EUR</mat-button-toggle>
+          </mat-button-toggle-group>
+
+          <span style="flex: 1 1 auto;"></span>
+
+          <button mat-button (click)="openPalette()">Ctrl/⌘+K</button>
+        </mat-toolbar>
+
+        <!-- Quick actions bar -->
+        <div style="padding: 10px 12px; border-bottom: 1px solid rgba(0,0,0,0.08);">
+          <mat-chip-set>
+            <mat-chip (click)="state.toggleCurrency()">Toggle USD/EUR</mat-chip>
+            <mat-chip>Export current view</mat-chip>
+            <mat-chip>Create alert</mat-chip>
+            <mat-chip>Diagnostics bundle</mat-chip>
+          </mat-chip-set>
+        </div>
+
+        <!-- Main canvas -->
+        <router-outlet></router-outlet>
+      </mat-sidenav-content>
+    </mat-sidenav-container>
+  `,
+})
+export class AppComponent {
+  query = '';
+  currency: 'USD' | 'EUR' = 'USD';
+  fromDate = new Date(Date.now() - 24 * 3600 * 1000);
+  toDate = new Date();
+
+  constructor(public readonly state: AppStateService, private readonly dialog: MatDialog) {
+    this.state.currency$.subscribe((c) => (this.currency = c));
+  }
+
+  applyRange() {
+    this.state.setDateRange(this.fromDate, this.toDate);
+  }
+
+  setCurrency(c: 'USD' | 'EUR') {
+    this.state.setCurrency(c);
+  }
+
+  @HostListener('window:keydown', ['$event'])
+  onKeydown(ev: KeyboardEvent) {
+    const isK = ev.key.toLowerCase() === 'k';
+    const combo = (ev.ctrlKey || ev.metaKey) && isK;
+    if (combo) {
+      ev.preventDefault();
+      this.openPalette();
+    }
+  }
+
+  openPalette() {
+    const actions: PaletteAction[] = [
+      { id: 'toggle-currency', title: 'Toggle USD/EUR', hint: 'Global', run: () => this.state.toggleCurrency() },
+      { id: 'export', title: 'Export current view', hint: 'CSV/PDF', run: () => alert('TODO: export') },
+      { id: 'create-alert', title: 'Create alert', hint: 'Alerts & Automations', run: () => alert('TODO: alert builder') },
+      { id: 'diagnostics', title: 'Diagnostics bundle', hint: 'Support', run: () => alert('TODO: diagnostics') },
+    ];
+    this.dialog.open(CommandPaletteComponent, { width: '640px', data: { actions } });
+  }
+}
+
+
+# =========================================
+# File: deploy/ecs/taskdef-api.json
+# =========================================
+{
+  "family": "trading-desktop-api",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "containerDefinitions": [
+    {
+      "name": "api",
+      "image": "YOUR_ECR_REPO:api",
+      "portMappings": [{ "containerPort": 8000, "protocol": "tcp" }],
+      "environment": [
+        { "name": "APP_ENV", "value": "prod" },
+        { "name": "DATABASE_URL", "value": "postgresql+asyncpg://..." },
+        { "name": "REDIS_URL", "value": "redis://..." },
+        { "name": "JWT_SECRET", "value": "CHANGE_ME" },
+        { "name": "CREATE_SCHEMA_ON_STARTUP", "value": "false" }
+      ],
+      "essential": true
+    }
+  ]
+}
+
+
+# =========================================
+# File: deploy/ecs/taskdef-worker.json
+# =========================================
+{
+  "family": "trading-desktop-worker",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "containerDefinitions": [
+    {
+      "name": "worker",
+      "image": "YOUR_ECR_REPO:worker",
+      "command": ["arq", "app.worker.worker_settings.WorkerSettings"],
+      "environment": [
+        { "name": "APP_ENV", "value": "prod" },
+        { "name": "DATABASE_URL", "value": "postgresql+asyncpg://..." },
+        { "name": "REDIS_URL", "value": "redis://..." }
+      ],
+      "essential": true
+    }
+  ]
+}

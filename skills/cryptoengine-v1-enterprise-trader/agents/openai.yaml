@@ -1,0 +1,4 @@
+interface:
+  display_name: "CryptoEngine V1 Guardrails"
+  short_description: "Architecture and safety rules for CryptoEngine V1"
+  default_prompt: "Use $cryptoengine-v1-enterprise-trader to keep CryptoEngine V1 code changes aligned with repo architecture and risk controls."
